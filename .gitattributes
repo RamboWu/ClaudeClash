@@ -1,0 +1,4 @@
+*.sh text eol=lf
+*.py text eol=lf
+*.swift text eol=lf
+DNS/postinstall text eol=lf
