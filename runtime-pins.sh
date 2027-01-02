@@ -11,3 +11,9 @@ pin() {
 }
 pin "${1:-}" mihomo coreDigest
 pin "${1:-}" Country.mmdb dbDigest
+probeDigest=""
+if [[ "${1:-}" != "--policy-only" && -n "${CC_PROBE_SHA256:-}" ]]; then
+  [[ "$CC_PROBE_SHA256" =~ ^[0-9a-f]{64}$ ]] || exit 1
+  probeDigest="$CC_PROBE_SHA256"
+fi
+printf 'let probeDigest = "%s"\n' "$probeDigest"

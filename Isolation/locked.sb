@@ -1,0 +1,5 @@
+(version 1)
+(deny default)
+(allow file-read* process-exec process-fork sysctl-read)
+(deny network*)
+(deny mach-lookup)

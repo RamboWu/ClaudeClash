@@ -32,6 +32,15 @@ import Foundation
     precondition(
       OutboundDecision.blocked(path: "", identifier: "com.anthropic.claudefordesktop.helper"))
     count += 1
+    // All combinations of direction, URL, socket hostname and the two audit tokens.
+    for bits in 0..<32 {
+      let denied = OutboundDecision.deny(
+        outbound: bits & 1 != 0, urlHost: bits & 2 != 0 ? "CLAUDE.AI." : nil,
+        socketHost: bits & 4 != 0 ? "api.anthropic.com" : "example.invalid",
+        app: bits & 8 != 0, process: bits & 16 != 0)
+      precondition(denied == (bits % 2 == 1 && bits > 1))
+      count += 1
+    }
     print("filter unit cases: \(count)")
   }
 }

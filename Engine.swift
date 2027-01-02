@@ -3,6 +3,7 @@ import Darwin
 import Foundation
 import LocalAuthentication
 import Security
+import SystemConfiguration
 
 typealias Obj = [String: Any]
 let fm = FileManager.default
@@ -13,7 +14,7 @@ let binary = engine.appendingPathComponent("mihomo")
 let store = base.appendingPathComponent("profile.enc")
 let verge = home.appendingPathComponent(
   "Library/Application Support/io.github.clash-verge-rev.clash-verge-rev")
-let domains = ["claude.ai", "claude.com", "anthropic.com", "claudeusercontent.com"]
+let domains = OutboundDecision.domains
 let secureGroup = "CC-Protected"
 let policyKey = "WebRtcIPHandlingUrl" as CFString
 let chrome = "com.google.Chrome" as CFString
@@ -21,9 +22,13 @@ func webRTC() -> Bool {
   guard CFPreferencesAppValueIsForced(policyKey, chrome),
     let v = CFPreferencesCopyAppValue(policyKey, chrome) as? [[String: String]]
   else { return false }
-  let patterns = Set(domains.flatMap { d in ["https", "http"].map { $0 + "://[*.]" + d } })
-  return Set(v.filter { $0["handling"] == "disable_non_proxied_udp" }.compactMap { $0["url"] })
-    == patterns && v.count == 8
+  return validRTCPolicy(v)
+}
+func validRTCPolicy(_ entries: [[String: String]]) -> Bool {
+  let expected = Set(domains.flatMap { d in ["https", "http"].map { $0 + "://[*.]" + d } })
+  return entries.count == expected.count
+    && entries.allSatisfy { $0["handling"] == "disable_non_proxied_udp" }
+    && Set(entries.compactMap { $0["url"] }) == expected
 }
 struct Failure: LocalizedError {
   let msg: String
@@ -249,6 +254,7 @@ struct Profile {
     }
     let dns: Obj = [
       "enable": true, "enhanced-mode": "fake-ip", "nameserver": ["system"],
+      "proxy-server-nameserver": ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"],
       "nameserver-policy": dnsPolicy,
     ]
     return [
@@ -259,19 +265,67 @@ struct Profile {
     ]
   }
 }
-func runCore(_ spec: Obj, check: Bool) throws -> Process {
+func ensureCoreReleased() throws {
+  let fd = open(engine.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+  guard fd >= 0 else { throw Failure("无法检查内核运行目录") }
+  defer { close(fd) }
+  try require(flock(fd, LOCK_EX | LOCK_NB) == 0, "旧内核仍持有运行锁，已禁止切换和重新启动")
+}
+
+struct ModeTransition {
+  private(set) var pending: String?
+  private(set) var uncertain = false
+  mutating func request(_ mode: String) throws {
+    try require(modes.contains(mode) && pending == nil && !uncertain, "切换未就绪")
+    pending = mode
+  }
+  mutating func finish(explicitStop: Bool, exited: Bool, status: Int32, released: Bool) -> String? {
+    defer { pending = nil }
+    let confirmed = explicitStop && exited && status == 73 && released
+    uncertain = !released || !exited || (explicitStop && !confirmed)
+    return confirmed ? pending : nil
+  }
+}
+
+func tunnelSpec(_ spec:Obj, nic:String, resolvers:[String]) throws -> Obj {
+  try enforceLocalOnly(spec)
+  try require(nic.range(of:"^en[0-9]+$",options:.regularExpression) != nil,"无效物理接口")
+  let servers=resolvers.filter { value in
+    guard let ip=addressBytes(value),ip.count==4 else {return false}
+    return !["0.0.0.0/8","127.0.0.0/8","198.18.0.0/15","224.0.0.0/3"].contains {inCIDR(ip,$0)}
+  }
+  guard !servers.isEmpty,var dns=spec["dns"] as? Obj else {throw Failure("没有可用的物理 DNS")}
+  var cfg=spec
+  // Never feed intercepted resolver packets back into the system resolver.
+  dns["nameserver"]=servers.map {"udp://"+$0+":53#"+nic}
+  cfg["dns"]=dns
+  cfg["interface-name"]=nic
+  cfg["tun"]=["enable":true,"file-descriptor":70,"stack":"gvisor","auto-route":false,
+              "auto-detect-interface":false,"mtu":1500,"dns-hijack":["any:53","tcp://any:53"]] as Obj
+  return cfg
+}
+
+func runCore(_ spec: Obj, check: Bool, device: FileHandle? = nil, nic:String = "") throws -> Process {
   try require(
     fm.isExecutableFile(atPath: binary.path)
       && fm.fileExists(atPath: engine.appendingPathComponent("Country.mmdb").path),
     "缺少本机内核或 GeoIP 数据库")
   if !check {
     try checkAssets()
+    try ensureCoreReleased()
     try require(verifyBundle(), "客户端或守护签名校验失败")
     try enforceLocalOnly(spec)
   }
   let p = Process()
   let input = Pipe()
-  let data = try json(spec)
+  var effective = spec
+  if device != nil {
+    guard !check, let store=SCDynamicStoreCreate(nil,"ClaudeClash" as CFString,nil,nil),
+          let dns=SCDynamicStoreCopyValue(store,"State:/Network/Global/DNS" as CFString) as? Obj,
+          let servers=dns["ServerAddresses"] as? [String] else {throw Failure("读取网络 DNS 失败")}
+    effective=try tunnelSpec(spec,nic:nic,resolvers:servers)
+  }
+  let data = try json(effective)
   p.executableURL = check ? URL(fileURLWithPath: "/usr/bin/sandbox-exec") : helper
   p.arguments =
     check
@@ -282,7 +336,8 @@ func runCore(_ spec: Obj, check: Bool) throws -> Process {
   p.environment = ["PATH": "/usr/bin:/bin", "HOME": home.path]
   p.standardInput = input
   p.standardOutput = FileHandle.nullDevice
-  p.standardError = FileHandle.nullDevice
+  p.standardError = device ?? FileHandle.nullDevice
+  if device != nil {p.environment?["CC_TUN_FD"]="1"}
   try p.run()
   do {
     try input.fileHandleForWriting.write(contentsOf: data)
@@ -324,13 +379,7 @@ func audit(_ source: Profile) throws -> Int {
           Array(r.suffix(p.rules.count)) == p.rules, "用户规则被覆盖")
       }
       if mode == "直连" { try require(r.last == "MATCH,DIRECT", "直连规则失效") }
-      let policies = (c["dns"] as! Obj)["nameserver-policy"] as! Obj
-      try require(
-        policies.count == 4
-          && policies.values.allSatisfy {
-            ($0 as? [String])?.first?.contains("#" + (active ? secureGroup : "REJECT") + "&")
-              == true
-          }, "DNS 配置异常")
+      try validateDNS(c, dedicated: active)
       _ = try runCore(c, check: true)
       cases += 1
     }
@@ -349,7 +398,24 @@ func command(_ arg: String) throws {
       "engine=\(status.coreOK) db=\(status.dbOK) supervisor=\(status.supervisorOK) chrome=\(status.chromeOK) systemFilter=inactive"
     )
     try require(status.localReady, "本地组件未通过完整性校验")
+    print("chrome-navigation-policy=\(chromeNavigationPolicy()) resolverFiles=\(resolverFilesMatch()) independentTarget=\(independentTargetRunning()) independentLaunchGuard=false")
     let v = try Profile(readVerge(), from: "Clash Verge")
+    var validated = 0
+    var unresolved = 0
+    for node in v.nodes.filter(pinned) {
+      var candidate = v
+      candidate.mode = "规则"
+      candidate.protected = named(node)
+      let server = node["server"] as! String
+      let literal = addressBytes(server) != nil
+      if !literal { unresolved += 1 }
+      // Documentation-only stand-in. This config never reaches the runtime launch path.
+      let session = try DedicatedSession(profile: candidate, destination: "api.anthropic.com",
+        endpoint: literal ? server : "192.0.2.1", port: 18001)
+      _ = try runCore(session.configuration, check: true)
+      validated += 1
+    }
+    print("dedicated-format-only=\(validated) needs-address=\(unresolved) live=false")
     print(
       "reference-only offline=\(try audit(v)) nodes=\(v.nodes.count) groups=\(v.groups.count) rules=\(v.rules.count)"
     )

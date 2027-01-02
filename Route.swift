@@ -99,9 +99,10 @@ extension Profile {
   func inspect(_ text: String) -> String {
     let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !value.isEmpty else { return "输入域名或 IP，仅在本机匹配，不发送 DNS 查询。" }
-    let host = (URLComponents(string: value)?.host ?? value).lowercased().trimmingCharacters(
+    let authority = value.contains("://") || value.hasPrefix("//") ? value : "//" + value
+    let host = (URLComponents(string: authority)?.host ?? value).lowercased().trimmingCharacters(
       in: CharacterSet(charactersIn: ".[ ]"))
-    if domains.contains(where: { host == $0 || host.hasSuffix("." + $0) }) {
+    if OutboundDecision.matches(host) {
       return "REJECT  ·  Claude 保护规则优先，当前版本拒绝放行"
     }
     if mode == "直连" { return "DIRECT  ·  普通流量直连" }

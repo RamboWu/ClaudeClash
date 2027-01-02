@@ -1,0 +1,33 @@
+#!/bin/sh
+set -eu
+[ "$3" = / ] || exit 1
+cd "$(dirname "$0")"
+service=local.domainshield.dns
+bin=/Library/PrivilegedHelperTools/$service
+plist=/Library/LaunchDaemons/$service.plist
+domains='claude.ai claude.com anthropic.com claudeusercontent.com'
+[ ! -L /private/etc/resolver ] || exit 1
+for f in "$bin" "$plist" $(for d in $domains; do echo "/private/etc/resolver/$d"; done); do
+ [ ! -e "$f" ] && [ ! -L "$f" ] || exit 1
+done
+if /usr/sbin/lsof -nP -i :45873 >/dev/null 2>&1; then exit 1; fi
+if /bin/launchctl print system/$service >/dev/null 2>&1; then exit 1; fi
+created=''
+rollback(){
+ for f in $created; do /bin/unlink "$f" || true; done
+ /bin/launchctl bootout system/$service 2>/dev/null || true
+ for f in "$bin" "$plist"; do if [ -f "$f" ]; then /bin/unlink "$f"; fi; done
+}
+trap rollback EXIT
+/usr/bin/install -o root -g wheel -m 755 guard "$bin"
+/usr/bin/install -o root -g wheel -m 644 service.plist "$plist"
+/bin/launchctl bootstrap system "$plist"
+/bin/sleep 1
+/bin/launchctl print system/$service | /usr/bin/grep -q 'state = running'
+/bin/mkdir -p /private/etc/resolver
+for d in $domains; do
+ f=/private/etc/resolver/$d
+ created="$created $f"
+ /usr/bin/install -o root -g wheel -m 644 resolver.txt "$f"
+done
+trap - EXIT

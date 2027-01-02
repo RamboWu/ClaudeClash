@@ -15,7 +15,7 @@ struct Readiness {
     if !dbOK { r.append("国内 IP 数据库校验不通过") }
     if !supervisorOK { r.append("退出守护未通过签名检查") }
     if !chromeOK { r.append("Chrome WebRTC 策略未匹配") }
-    r.append("系统过滤器尚未激活")
+    r.append("尚未验证真实 Claude 的系统级拦截")
     return r
   }
   static func scan() -> Readiness {
@@ -59,15 +59,13 @@ func enforceLocalOnly(_ c: Obj) throws {
     c["find-process-mode"] as? String == "strict",
     c["geo-auto-update"] as? Bool == false, let groups = c["proxy-groups"] as? [Obj],
     !groups.contains(where: { named($0) == secureGroup }), let rules = c["rules"] as? [String],
-    rules.count > matchers.count * 3, let dns = c["dns"] as? Obj, dns["enable"] as? Bool == true,
-    let policy = dns["nameserver-policy"] as? [String: [String]], policy.count == domains.count
+    rules.count > matchers.count * 3,
+    c["ipv6"] as? Bool == true, c["log-level"] as? String == "silent",
+    c["profile"] as? [String: Bool] == ["store-selected": false]
   else {
     throw Failure("监听地址、DNS 或模式不满足隔离要求，拒绝启动")
   }
-  for d in domains {
-    try require(
-      policy["+." + d] == ["https://1.1.1.1/dns-query#REJECT&disable-ipv6=true"], "目标 DNS 策略未锁定")
-  }
+  try validateDNS(c, dedicated: false)
   for (ix, m) in matchers.enumerated() {
     let a = ix * 3
     let expected = [
@@ -75,5 +73,52 @@ func enforceLocalOnly(_ c: Obj) throws {
       "AND,((" + m + "),(IP-CIDR6,::/0,no-resolve)),REJECT", m + ",REJECT",
     ]
     try require(Array(rules[a..<(a + 3)]) == expected, "保护规则顺序或动作发生变化，拒绝启动")
+  }
+}
+
+func validateDNS(_ c: Obj, dedicated: Bool) throws {
+  let target = dedicated ? secureGroup : "REJECT"
+  let expected = Dictionary(uniqueKeysWithValues: domains.map {
+    ("+." + $0, ["https://1.1.1.1/dns-query#" + target + "&disable-ipv6=true"])
+  })
+  guard let dns = c["dns"] as? Obj,
+    Set(dns.keys) == ["enable", "enhanced-mode", "nameserver", "nameserver-policy", "proxy-server-nameserver"],
+    dns["enable"] as? Bool == true, dns["enhanced-mode"] as? String == "fake-ip",
+    dns["proxy-server-nameserver"] as? [String] == ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"],
+    dns["nameserver"] as? [String] == ["system"],
+    dns["nameserver-policy"] as? [String: [String]] == expected
+  else { throw Failure("目标 DNS 策略未锁定") }
+}
+
+func chromeNavigationPolicy() -> Bool {
+  let key = "URLBlocklist" as CFString
+  guard CFPreferencesAppValueIsForced(key, chrome),
+    let blocked = CFPreferencesCopyAppValue(key, chrome) as? [String],
+    Set(domains).isSubset(of: Set(blocked)) else { return false }
+  if let allowed = CFPreferencesCopyAppValue("URLAllowlist" as CFString, chrome) {
+    return (allowed as? [String])?.isEmpty == true
+  }
+  return true
+}
+
+// Read-only diagnostic. Never terminate unrelated apps or imply pre-launch enforcement.
+func independentTargetRunning() -> Bool {
+  var pids = [Int32](repeating: 0, count: 8192)
+  let count = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<Int32>.size))
+  guard count > 0 else { return false }
+  var path = [CChar](repeating: 0, count: 4096)
+  for pid in pids.prefix(Int(count)) where pid > 0 {
+    guard proc_pidpath(pid, &path, 4096) > 0 else { continue }
+    let value = String(cString: path)
+    guard value.localizedCaseInsensitiveContains("claude") else { continue }
+    if OutboundDecision.blocked(path: value, identifier: "") { return true }
+  }
+  return false
+}
+
+func resolverFilesMatch() -> Bool {
+  let expected = "# local.domainshield.dns v1\nnameserver 127.0.0.1\nport 45873\n"
+  return domains.allSatisfy {
+    (try? String(contentsOfFile: "/private/etc/resolver/" + $0, encoding: .utf8)) == expected
   }
 }

@@ -8,6 +8,12 @@ enum OutboundDecision {
     let s = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
     return domains.contains { s == $0 || s.hasSuffix("." + $0) }
   }
+  // Delay process lookups until both hostname sources have been checked.
+  static func deny(outbound: Bool, urlHost: String?, socketHost: String?,
+                   app: @autoclosure () -> Bool, process: @autoclosure () -> Bool) -> Bool {
+    guard outbound else { return false }
+    return urlHost.map(matches) == true || socketHost.map(matches) == true || app() || process()
+  }
   static func blocked(path: String, identifier: String) -> Bool {
     let id = identifier.lowercased()
     let p = path.lowercased()

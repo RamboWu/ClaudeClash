@@ -11,6 +11,4 @@ jobs:
           persist-credentials: false
       - run: ./test-offline.sh --policy-only
       - name: Type-check the client without runtime assets
-        run: |
-          ./runtime-pins.sh --policy-only > "$RUNNER_TEMP/RuntimePins.swift"
-          swiftc -swift-version 5 -parse-as-library -typecheck "$RUNNER_TEMP/RuntimePins.swift" Engine.swift Safety.swift Route.swift App.swift
+        run: ./Network/check-build.sh

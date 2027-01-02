@@ -1,16 +1,27 @@
-// Compiled as an offline integration check. Never linked into the unsigned preview.
+// Only linked in the separately provisioned build.
 // Requires an entitled, signed host and provider; no startup path auto-installs it.
 import Foundation
+import Combine
 import NetworkExtension
 import SystemExtensions
 
-final class HostBridge: NSObject, OSSystemExtensionRequestDelegate {
+final class HostBridge: NSObject, ObservableObject, OSSystemExtensionRequestDelegate {
   static let id = "local.claudeclash.client.filter"
   enum Stage: Equatable {
     case idle, submitted, awaitingApproval, rebootRequired, configured
     case failed(String)
   }
-  private(set) var stage: Stage = .idle
+  @Published private(set) var stage: Stage = .idle
+  var status: String {
+    switch stage {
+    case .idle: return "未请求激活"
+    case .submitted: return "等待系统响应"
+    case .awaitingApproval: return "等待系统设置批准"
+    case .rebootRequired: return "等待重启"
+    case .configured: return "系统配置已保存，拦截效果待验证"
+    case .failed(let reason): return reason
+    }
+  }
   private var pending: OSSystemExtensionRequest?
   // Release builds must invoke only after explicit system-filter consent.
   func activateAfterConsent() {
@@ -84,6 +95,7 @@ final class HostBridge: NSObject, OSSystemExtensionRequestDelegate {
         manager.loadFromPreferences { reloadError in
           let ok =
             reloadError == nil && manager.isEnabled
+            && manager.providerConfiguration?.filterSockets == true
             && manager.providerConfiguration?.filterDataProviderBundleIdentifier == Self.id
           self.stage = ok ? .configured : .failed("系统未确认过滤设置")
         }

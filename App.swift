@@ -40,12 +40,104 @@ func safeError(_ error: Error) -> String { (error as? Failure)?.msg ?? "操作�
   @Published var latencies = [String: String]()
   @Published var autoStart = SMAppService.mainApp.status == .enabled
   var pending: Profile?
+  @Published var useSystem = UserDefaults.standard.bool(forKey:"ccSystem") {didSet {UserDefaults.standard.set(useSystem,forKey:"ccSystem")}}
+  @Published var useTun = UserDefaults.standard.bool(forKey:"ccTun") {didSet {UserDefaults.standard.set(useTun,forKey:"ccTun")}}
+  var lease:NetworkLease?
   var task: Process?
+  @Published var transition = ModeTransition()
+  @Published var resolverReady = resolverFilesMatch()
+  @Published var navigationReady = chromeNavigationPolicy()
+  @Published var ipv6 = globalIPv6Present()
+  @Published var gateStatus = "检查中"
+  private var checkingGate = false
+  func refreshGate() {
+    guard !checkingGate else {return}
+    checkingGate = true
+    DispatchQueue.global(qos:.utility).async {
+      let result: String
+      do {try LuLuGate.check(); result = "替身规则匹配"}
+      catch {result = "未就绪"}
+      DispatchQueue.main.async { self.gateStatus = result; self.checkingGate = false }
+    }
+  }
+  func checkBootstrap() {
+    guard let source = profile, !busy, !running, !stopping, task == nil else {return}
+    busy = true
+    DispatchQueue.global(qos:.userInitiated).async {
+      let result: String
+      do {
+        try require(verifyBundle() && webRTC() && chromeNavigationPolicy() && resolverFilesMatch(),
+                    "请检查客户端签名、Chrome 策略和 DNS 配置")
+        try require(source.mode != "直连","直连模式下禁止启动专用通道")
+        try LuLuGate.admit()
+        _ = try Bootstrap.fresh(source,supervisor:helper)
+        try LuLuGate.check()
+        result = "已通过指定节点完成加密解析，临时通道已关闭。未访问 Claude。"
+      } catch {result = safeError(error)}
+      DispatchQueue.main.async {self.busy = false; self.message = result}
+    }
+  }
+  func runLocalCheck() {
+    guard !busy && !running && !stopping && task == nil else { return }
+    busy = true
+    DispatchQueue.global().async {
+      let result: String
+      do {
+        try LuLuGate.admit()
+        try ManagedChannel().runLocal()
+        try LuLuGate.check()
+        result = "LuLu 已拒绝替身回环连接，沙盒与专用通道自检通过。仅测试替身，未访问外网。"
+      } catch { result = safeError(error) }
+      DispatchQueue.main.async { self.busy = false; self.message = result }
+    }
+  }
+  func lockTarget(_ locking: Bool) {
+    let panel = NSOpenPanel()
+    panel.allowsMultipleSelection = false
+    panel.prompt = locking ? "选择要锁定的文件" : "选择要恢复的文件"
+    guard panel.runModal() == .OK, let url = panel.url else { return }
+    do {
+      let path = try LaunchLock.resolve(url)
+      let alert = NSAlert()
+      alert.messageText = locking ? "禁止此文件启动？" : "恢复原执行权限？"
+      alert.informativeText = path.path + "\n仅作用于此文件。锁定期间即使代理开启也不能启动。已有进程、新副本和更新后的文件不受保护。"
+      alert.addButton(withTitle:"取消")
+      alert.addButton(withTitle:locking ? "锁定" : "恢复")
+      guard alert.runModal() == .alertSecondButtonReturn else { return }
+      try LaunchLock.apply(url, lock: locking)
+      message = locking ? "已移除此文件的执行权限。" : "已恢复原始执行权限。"
+    } catch { message = safeError(error) }
+  }
+  @Published var independentDetected = false
+  private var monitoring: Timer?
+  func refreshProtection() {
+    ipv6 = globalIPv6Present()
+    resolverReady = resolverFilesMatch()
+    navigationReady = chromeNavigationPolicy()
+    chromeReady = webRTC()
+    independentDetected = independentTargetRunning()
+    refreshGate()
+  }
+  func changeMode(_ mode: String) {
+    guard !busy, !stopping, !transition.uncertain, mode != p.mode else { return }
+    do {
+      if task != nil {
+        try transition.request(mode)
+        stop()
+      } else {
+        try ensureCoreReleased()
+        update { $0.mode = mode }
+      }
+    } catch { message = safeError(error) }
+  }
   @Published var stopping = false
   var subscription: String = ""
   var edit: Int?
   var p: Profile { profile! }
   init() {
+    #if FIELD_TEST
+      if CommandLine.arguments.contains("--field-run") {return}
+    #endif
     #if PREVIEW
       components = Readiness(coreOK: true, dbOK: true, supervisorOK: true, chromeOK: true)
       profile = try! Profile(
@@ -72,6 +164,10 @@ func safeError(_ error: Error) -> String { (error as? Failure)?.msg ?? "操作�
         self.chromeReady = result.chromeOK
       }
     }
+    refreshProtection()
+    monitoring = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
+      Task { @MainActor in self?.refreshProtection() }
+    }
     guard fm.fileExists(atPath: store.path) else { return }
     do {
       let d = try load()
@@ -80,13 +176,18 @@ func safeError(_ error: Error) -> String { (error as? Failure)?.msg ?? "操作�
     } catch { message = safeError(error) }
   }
   func commit(_ next: Profile, url: String? = nil) throws {
-    try require(!running && !busy, "请先停止本机代理或等待校验完成")
+    try require(!running && !busy && !stopping && task == nil && !transition.uncertain,
+                "请先确认旧内核已退出")
+    try ensureCoreReleased()
     try checkAssets()
     let checked = try Profile(next.data)
     _ = try runCore(checked.config(), check: true)
     _ = try runCore(checked.config(candidate: true), check: true)
     var data = checked.data
     data["ccSubscription"] = url ?? subscription
+    #if FIELD_TEST
+      if CommandLine.arguments.contains("--field-run") {profile = checked; return}
+    #endif
     try save(data)
     if let url {
       subscription = url
@@ -170,9 +271,11 @@ func safeError(_ error: Error) -> String { (error as? Failure)?.msg ?? "操作�
       } catch { message = "订阅读取失败，请检查地址或节点格式" }
     }
   }
-  func start() {
+  func start(prepared: NetworkLease? = nil) {
     do {
-      try require(!running && !busy && !stopping, "请等待操作完成")
+      try require(!running && !busy && !stopping && task == nil && !transition.uncertain,
+                  "请先确认旧内核已退出")
+      try ensureCoreReleased()
       try require(
         !NSWorkspace.shared.runningApplications.contains {
           $0.bundleURL?.lastPathComponent == "Clash Verge.app"
@@ -184,32 +287,50 @@ func safeError(_ error: Error) -> String { (error as? Failure)?.msg ?? "操作�
             && $0.processIdentifier != ProcessInfo.processInfo.processIdentifier
         }, "已有其他客户端副本运行")
       components = Readiness.scan()
-      let child = try runCore(p.config(), check: false)
+      let runtime=try Bootstrap.runtime(p)
+      let lease = try prepared ?? (useSystem || useTun ? NetworkLease(proxy:useSystem,tun:useTun) : nil)
+      let child = try runCore(runtime.config(), check:false,device:lease?.device,nic:lease?.nic ?? "")
+      do {try lease?.activate(child)} catch {
+        if child.isRunning {child.terminate()}
+        child.waitUntilExit()
+        lease?.releaseNetwork()
+        throw error
+      }
+      self.lease=lease
       task = child
       running = true
       child.terminationHandler = { process in
         DispatchQueue.main.async {
-          if self.task === process {
-            self.task = nil
-            self.running = false
-            if !self.stopping { self.message = "内核已退出，当前没有网络接管。" }
-            self.stopping = false
+          guard self.task === process else { return }
+          self.lease?.releaseNetwork();self.lease=nil
+          let requested = self.stopping
+          let next = self.transition.finish(explicitStop: requested,
+            exited: process.terminationReason == .exit, status: process.terminationStatus,
+            released: (try? ensureCoreReleased()) != nil)
+          self.task = nil
+          self.running = false
+          self.stopping = false
+          if self.transition.uncertain {
+            self.message = "未确认旧内核已正常回收。已取消切换，禁止启动。请检查残留进程后重新打开客户端。"
+          } else if let next {
+            do {
+              var updated = self.p
+              updated.mode = next
+              try self.commit(updated)
+              self.last = "旧内核已退出，已保存" + next + "模式。代理保持停止。"
+            } catch { self.message = safeError(error) }
+          } else if !requested {
+            self.message = "内核已退出，当前没有网络接管。"
           }
         }
       }
     } catch { message = safeError(error) }
   }
   func stop() {
-    if let t = task, t.isRunning {
-      if !stopping {
-        stopping = true
-        t.terminate()
-      }
-    } else {
-      task = nil
-      running = false
-      stopping = false
-    }
+    guard let t = task, !stopping else { return }
+    stopping = true
+    // The termination handler owns the transition even if the child already exited.
+    if t.isRunning { t.terminate() }
   }
   func measure() {
     busy = true
@@ -317,6 +438,10 @@ struct MapLine: View {
   }
 }
 struct Root: View {
+  #if SYSTEM_FILTER
+  @StateObject private var filterBridge = HostBridge()
+  @State private var askForFilter = false
+  #endif
   @ObservedObject var m: StateModel
   @State var search = ""
   @State var routeQuery = ""
@@ -349,7 +474,7 @@ struct Root: View {
           Circle().fill(m.running ? .green : Color.gray).frame(width: 7, height: 7)
           Text(m.running ? "本地内核运行中" : "未接管网络")
           Spacer()
-          Text("0.2").monospacedDigit()
+          Text("0.3.1").monospacedDigit()
         }.font(.caption).foregroundStyle(mute).padding(10)
       }.padding(.top, 24).padding(.horizontal, 14).padding(.bottom, 10).frame(width: 200)
         .background(Color.white)
@@ -367,7 +492,7 @@ struct Root: View {
             }.disabled(disabled)
           }
         }
-        if m.profile == nil {
+        if m.profile == nil && m.page != 3 {
           Card {
             VStack(alignment: .leading, spacing: 16) {
               Info("square.and.arrow.down", "添加配置", "读取当前 Clash Verge，或选择本地 YAML / JSON 配置。")
@@ -422,7 +547,7 @@ struct Root: View {
             m.running ? "本地代理 · 127.0.0.1:17896" : "离线准备",
             systemImage: m.running ? "network" : "power"
           ).font(.system(size: 23, weight: .semibold))
-          Text(m.running ? "仅处理明确接入的连接，未接管系统" : "当前网络保持原样，未启动代理服务").font(.system(size: 13)).opacity(
+          Text(m.running ? "本机代理已启动，接管范围见设置" : "当前网络保持原样，未启动代理服务").font(.system(size: 13)).opacity(
             0.88)
           HStack(spacing: 12) {
             Button {
@@ -434,7 +559,7 @@ struct Root: View {
               .foregroundStyle(ink).padding(.vertical, 7).padding(.horizontal, 14).background(
                 Color.white, in: RoundedRectangle(cornerRadius: 8))
             }.buttonStyle(.plain).disabled(
-              m.busy || m.stopping || (!m.running && m.components?.localReady != true))
+              m.busy || m.stopping || m.transition.uncertain || (!m.running && m.components?.localReady != true))
             Text(m.last).font(.caption).opacity(0.9)
           }.padding(.top, 8)
         }.foregroundStyle(.white).padding(24)
@@ -443,14 +568,14 @@ struct Root: View {
         HStack {
           Info(
             "arrow.triangle.branch", "路由模式",
-            m.p.mode == "规则"
+            m.running ? "切换会先停止本地代理，确认退出后保存。需手动重启。" : m.p.mode == "规则"
               ? (m.p.rules.first == "GEOIP,CN,DIRECT" ? "国内 IP 直连，其余按规则分流" : "按普通规则从上到下匹配")
               : "仅改变普通流量，保留保护规则")
           Spacer()
           HStack(spacing: 3) {
             ForEach(modes, id: \.self) { v in
               Button {
-                m.update { $0.mode = v }
+                m.changeMode(v)
               } label: {
                 Text(v).font(.system(size: 12, weight: .medium)).frame(width: 54, height: 26)
                   .foregroundStyle(m.p.mode == v ? Color.white : mute)
@@ -458,7 +583,8 @@ struct Root: View {
                     m.p.mode == v ? blue : Color.clear, in: RoundedRectangle(cornerRadius: 7))
               }.buttonStyle(.plain)
             }
-          }.padding(3).background(shade, in: RoundedRectangle(cornerRadius: 9)).disabled(disabled)
+          }.padding(3).background(shade, in: RoundedRectangle(cornerRadius: 9))
+            .disabled(m.busy || m.stopping || m.transition.uncertain)
         }
       }
       HStack(spacing: 16) {
@@ -489,7 +615,7 @@ struct Root: View {
       }
       Card {
         HStack {
-          Info("exclamationmark.shield", "系统级断网保护尚未就绪", "仅能拒绝进入本地代理的目标流量，无法限制绕行或退出后的连接。")
+          Info("exclamationmark.shield", m.independentDetected ? "发现可能绕过代理的独立进程" : "系统级断网保护尚未就绪", "仅能拒绝进入本地代理的目标流量，无法限制绕行或退出后的连接。")
           Spacer()
           Button("查看详情") { m.page = 3 }
         }
@@ -632,7 +758,19 @@ struct Root: View {
     ScrollView {
       VStack(alignment: .leading, spacing: 12) {
         HStack {
+          #if SYSTEM_FILTER
+          Text(filterBridge.status).font(.headline).foregroundStyle(amber)
+          Button("申请系统过滤") { askForFilter = true }
+            .disabled(filterBridge.stage != .idle)
+            .alert("启用系统出站过滤？", isPresented: $askForFilter) {
+              Button("取消", role: .cancel) {}
+              Button("申请授权") { filterBridge.activateAfterConsent() }
+            } message: {
+              Text("将向 macOS 申请常驻过滤器。即使代理正常，也会持续拒绝识别到的目标进程和域名。")
+            }
+          #else
           Text("系统过滤未启用，Claude 流量仅在本地代理内被拒绝").font(.headline).foregroundStyle(amber)
+          #endif
           Spacer()
         }
         HStack(spacing: 8) {
@@ -652,18 +790,55 @@ struct Root: View {
           VStack(spacing: 12) {
             row(
               "arrow.triangle.branch", "专用代理", "候选线路只允许单个合格节点，不含直连回退。",
-              m.p.protected.isEmpty ? "未选节点" : "候选配置")
+              (m.profile?.protected.isEmpty ?? true) ? "未选节点" : "候选配置")
             Divider()
-            row("lock.shield", "DNS", "候选策略使用代理加密解析。系统 DNS 不受接管。", "待验证")
+            row("lock.shield", "系统 DNS", "仅检查四个目标域名的解析配置，无法覆盖自带 DNS。",
+                m.resolverReady ? "文件匹配" : "未配置")
             Divider()
-            row("video", "WebRTC", "仅核对 Chrome 指定来源的非代理 UDP 策略。", m.chromeReady ? "策略已安装" : "未检测到")
+            HStack {
+              Info("lock.shield", "节点加密解析", "通过固定 TLS 节点联网检查，失败时不使用系统 DNS。")
+              Spacer()
+              Button("测试解析") {m.checkBootstrap()}.disabled(disabled || m.profile == nil)
+            }
             Divider()
-            row("network", "IPv6", "拒绝已匹配的 IPv6 目标，不关闭系统 IPv6。", "已配置")
+            row("video", "WebRTC", "Chrome 目标站点限制非代理 UDP。未验证实际数据包。", m.chromeReady ? "策略已安装" : "未检测到")
+            Divider()
+            row("network", "IPv6", "只检查本机接口的全局单播地址，不代表实际泄漏。",
+                m.ipv6 == nil ? "未知" : (m.ipv6 == true ? "存在潜在路径" : "未发现全局地址"))
             Divider()
             row(
               "dot.radiowaves.left.and.right", "QUIC / UDP", "已匹配的目标 UDP 一律拒绝，不阻断其他应用的 UDP。", "已配置")
             Divider()
-            row("power", "独立断网保护", "当前仅处理本地代理内的请求，无法阻断进程直接联网。", "未部署")
+            HStack {
+              row("globe", "Chrome 导航", "始终锁定四个目标域名，不覆盖已建立的连接。",
+                  m.navigationReady ? "策略匹配" : "未确认")
+              if !m.navigationReady {
+                Button("打开描述文件") {
+                  if let url = Bundle.main.url(forResource: "Chrome-Quarantine", withExtension: "mobileconfig") {
+                    NSWorkspace.shared.open(url)
+                  }
+                }
+              }
+            }
+            Divider()
+            row("shield", "LuLu 规则", "仅检查 CCStandaloneProbe。点下方自检验证回环拦截。", m.gateStatus)
+            Divider()
+            row("power", "Claude 独立启动", "仅检测已知路径。替身规则不覆盖真实应用。",
+                m.independentDetected ? "发现未隔离进程" : "未验证防护")
+            Divider()
+            HStack {
+              Text("单文件启动锁").font(.headline)
+              Spacer()
+              Button("锁定启动…") { m.lockTarget(true) }
+              Button("恢复权限…") { m.lockTarget(false) }
+            }.disabled(disabled)
+            Text("仅限制选中的原生文件，不能覆盖复制、更新、脚本或运行中的进程。").font(.caption).foregroundStyle(mute)
+            Divider()
+            HStack {
+              Info("lock.rectangle", "沙盒与专用通道", "先验证 LuLu 拦截，再测试本机专用通道。")
+              Spacer()
+              Button("本机自检") { m.runLocalCheck() }.disabled(disabled)
+            }
           }
         }
         Text(domains.joined(separator: "   ·   ")).font(.caption).foregroundStyle(mute)
@@ -690,7 +865,10 @@ struct Root: View {
         VStack(alignment: .leading, spacing: 16) {
           Info("key", "本机加密存储", "节点和订阅地址以 AES-GCM 加密，密钥保存于本机钥匙串。")
           Divider()
-          Info("cpu", "独立 Mihomo 内核", "本地代理 127.0.0.1:17896 · 不接管系统代理或 TUN。")
+          Info("cpu", "独立 Mihomo 内核", "本地代理 127.0.0.1:17896 · 停止后恢复原设置。")
+          Toggle("接管当前网络的系统代理",isOn:$m.useSystem).disabled(disabled)
+          Toggle("IPv4 TUN（实验性）",isOn:$m.useTun).disabled(disabled)
+          Text("启动时申请管理员权限。请先退出其他代理，TUN 会改变整机 IPv4 路由。").font(.caption)
           Divider()
           Toggle(
             "登录时打开管理界面（不启动代理）",
@@ -709,7 +887,7 @@ struct Root: View {
               }))
         }
       }
-      Text("ClaudeClash 0.2  ·  仅供本机预览  ·  不会自动更新订阅或启动测速").foregroundStyle(mute).font(.caption)
+      Text("ClaudeClash 0.3.1  ·  仅供本机预览  ·  不会自动更新订阅或启动测速").foregroundStyle(mute).font(.caption)
       Spacer()
     }
   }
@@ -757,7 +935,7 @@ struct Editor: View {
         Text("仅替换 ClaudeClash 中的配置和订阅。原客户端不变，原有自定义编辑将被覆盖。").foregroundStyle(mute)
       case .start:
         Text("启动本地代理？").font(.title2.bold())
-        Text("启动后可能触发策略组联网。仅监听 127.0.0.1:17896，不会切换系统代理或启动 TUN。原 Clash Verge 打开时禁止启动。")
+        Text("启动后可能触发策略组联网。系统代理：\(m.useSystem ? "开启" : "关闭")，IPv4 TUN：\(m.useTun ? "开启" : "关闭")。原 Clash Verge 打开时禁止启动。")
         Text("系统级断网保护尚未完成，不要使用 Claude。").foregroundStyle(amber)
       case .latency:
         Text("开始真实 TCP 测速？").font(.title2.bold())
@@ -847,6 +1025,28 @@ struct Editor: View {
       renderPreview()
       exit(0)
     #endif
+    if CommandLine.arguments.dropFirst().first == "--prepare-bootstrap" {
+      do {try Bootstrap.prepare(Profile(load())); exit(0)}
+      catch {print(safeError(error));exit(1)}
+    }
+    #if FIELD_TEST
+      if CommandLine.arguments.contains("--field-run") {
+        do {try Field.run(); exit(0)} catch {print(safeError(error));exit(1)}
+      }
+    #endif
+    if let arg = CommandLine.arguments.dropFirst().first, ["--lulu-check","--guarded-loopback"].contains(arg) {
+      do {
+        try LuLuGate.admit()
+        if arg == "--guarded-loopback" {try ManagedChannel().runLocal(); try LuLuGate.check()}
+        print("LuLu probe-only PASS",arg)
+        exit(0)
+      } catch {print(safeError(error));exit(1)}
+    }
+    if CommandLine.arguments.dropFirst().first == "--controlled-loopback" {
+      do { try ManagedChannel().runLocal(); print("controlled loopback PASS"); exit(0) }
+      catch { print(safeError(error)); exit(1) }
+    }
+    if CommandLine.arguments.dropFirst().first == "--preflight" { print("globalIPv6Address=\(globalIPv6Present().map(String.init) ?? "unknown") egress=untested") }
     if let arg = CommandLine.arguments.dropFirst().first,
       ["--migrate", "--verify", "--preflight"].contains(arg)
     {
@@ -885,8 +1085,8 @@ struct MenuContent: View {
     if m.profile != nil {
       Divider()
       ForEach(modes, id: \.self) { v in
-        Button((v == m.p.mode ? "✓  " : "    ") + v) { m.update { $0.mode = v } }.disabled(
-          m.busy || m.running)
+        Button((v == m.p.mode ? "✓  " : "    ") + v) { m.changeMode(v) }.disabled(
+          m.busy || m.stopping || m.transition.uncertain)
       }
       Menu("默认线路") {
         ForEach(m.p.options, id: \.self) { v in Button(v) { m.update { $0.selected = v } } }
